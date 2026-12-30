@@ -16,7 +16,7 @@ A moment later, the link is on your clipboard, ready to paste.
 ## Features
 
 - **Automatic uploads** from `Win+Shift+S` and `PrintScreen`, with no extra hotkeys to learn
-- **Link copied to clipboard** as soon as the upload finishes
+- **Link copied to clipboard** as soon as the upload finishes, with the screenshot just before it in clipboard history (`Win+V`)
 - **Drag and drop** any file anywhere onto the window to upload it
 - **Right-click upload**: "Upload to e-z" in Explorer's file menu
 - **Dark theme** (on by default)

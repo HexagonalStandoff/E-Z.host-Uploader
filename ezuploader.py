@@ -268,6 +268,70 @@ def make_icon(size=64, paused=False):
 
 
 # --------------------------------------------------------------------------
+# Clipboard
+# --------------------------------------------------------------------------
+HISTORY_DELAY = 1.0  # seconds Windows gets to record the image in clipboard history
+
+
+def put_image_on_clipboard(img):
+    """Make img the current clipboard item. Returns False if that isn't possible."""
+    if not user32:
+        return False
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="BMP")
+    dib = buf.getvalue()[14:]  # CF_DIB is a BMP without its 14 byte file header
+
+    # private DLL handles, so these argument types don't affect other libraries
+    u = ctypes.WinDLL("user32")
+    k = ctypes.WinDLL("kernel32")
+    handle = ctypes.c_void_p
+    u.CreateWindowExW.restype = handle
+    u.CreateWindowExW.argtypes = [ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                                  ctypes.c_uint32] + [ctypes.c_int] * 4 + [handle] * 4
+    u.DestroyWindow.argtypes = [handle]
+    u.OpenClipboard.argtypes = [handle]
+    u.SetClipboardData.restype = handle
+    u.SetClipboardData.argtypes = [ctypes.c_uint, handle]
+    k.GlobalAlloc.restype = handle
+    k.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    k.GlobalLock.restype = handle
+    k.GlobalLock.argtypes = [handle]
+    k.GlobalUnlock.argtypes = [handle]
+    k.GlobalFree.argtypes = [handle]
+
+    # the clipboard only accepts data from a caller that owns a window
+    hwnd = u.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+    if not hwnd:
+        return False
+    try:
+        for _ in range(8):  # another program may have the clipboard open
+            if u.OpenClipboard(hwnd):
+                break
+            time.sleep(0.1)
+        else:
+            return False
+        try:
+            mem = k.GlobalAlloc(0x0002, len(dib))  # GMEM_MOVEABLE
+            if not mem:
+                return False
+            ptr = k.GlobalLock(mem)
+            if not ptr:
+                k.GlobalFree(mem)
+                return False
+            ctypes.memmove(ptr, dib, len(dib))
+            k.GlobalUnlock(mem)
+            u.EmptyClipboard()
+            if not u.SetClipboardData(8, mem):  # CF_DIB
+                k.GlobalFree(mem)
+                return False
+            return True
+        finally:
+            u.CloseClipboard()
+    finally:
+        u.DestroyWindow(hwnd)
+
+
+# --------------------------------------------------------------------------
 # Upload progress
 # --------------------------------------------------------------------------
 class ProgressBody(io.BytesIO):
@@ -298,6 +362,7 @@ class App:
         self.active = {}  # uploads in flight: id -> (bytes sent, total bytes)
         self._tray_percent = None
         self._ignore_seq = None
+        self._restoring = False  # True while we re-copy a screenshot ourselves
 
         self.dnd = False
         self.root = None
@@ -648,7 +713,7 @@ class App:
             if seq == last:
                 continue
             last = seq
-            if not self.cfg["enabled"] or seq == self._ignore_seq:
+            if self._restoring or not self.cfg["enabled"] or seq == self._ignore_seq:
                 continue
             time.sleep(0.15)  # let the snipping tool finish writing
             img = self.read_clipboard_image()
@@ -759,12 +824,25 @@ class App:
             return
         url = self.send(name, buf, "image/png", timeout=60, label="Uploading screenshot…")
         if url:
-            pyperclip.copy(url)
-            self._ignore_seq = self.clip_seq()
+            self.copy_screenshot_link(img, url)
             self.events.put(("status", True, "Uploaded! Link copied to clipboard."))
             self.notify("Link copied to clipboard.")
             if self.cfg["open_in_browser"]:
                 webbrowser.open(url)
+
+    def copy_screenshot_link(self, img, url):
+        """Leave the screenshot and then the link in clipboard history."""
+        self._restoring = True
+        try:
+            try:
+                if put_image_on_clipboard(img):
+                    time.sleep(HISTORY_DELAY)
+            except Exception:
+                pass  # copying the link matters more
+            pyperclip.copy(url)
+            self._ignore_seq = self.clip_seq()
+        finally:
+            self._restoring = False
 
     def send(self, name, fileobj, mime, timeout, label="Uploading…"):
         """POST one file to e-z.host. Returns the URL, or None on failure."""
