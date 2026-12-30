@@ -5,6 +5,9 @@ Watches the Windows clipboard. When you take a screenshot (Win+Shift+S or
 PrintScreen) it uploads the image to e-z.host and puts the resulting URL on
 your clipboard, ready to paste.
 
+Files can also be uploaded by dropping them on the window, or by right-clicking
+them in Explorer and choosing "Upload to e-z".
+
 Build:  see build.bat
 """
 import sys
@@ -36,13 +39,21 @@ try:
 except ImportError:  # not on Windows
     winreg = None
 
+try:
+    from tkinterdnd2 import TkinterDnD, DND_FILES
+except ImportError:  # drag and drop is unavailable without it
+    TkinterDnD = DND_FILES = None
+
 APP_NAME = "EZ Screenshot Uploader"
 APP_ID = "EZScreenshotUploader"
 UPLOAD_URL = "https://api.e-z.host/files"          # uploadURL
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024               # 100 MB limit for file uploads
+PREMIUM_LIMIT_MB = 100                             # upload limit for premium members
+FREE_LIMIT_MB = 25                                 # upload limit for everyone else
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_ID)
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 KEYRING_SERVICE = APP_ID
+QUEUE_DIR = os.path.join(CONFIG_DIR, "queue")      # right-click upload requests
+QUEUE_MAX_AGE = 120                                # seconds before a request is stale
 
 DEFAULTS = {
     "enabled": True,
@@ -51,6 +62,9 @@ DEFAULTS = {
     "close_to_tray": True,
     "notifications": True,
     "open_in_browser": False,
+    "context_menu": True,
+    "dark_theme": True,
+    "premium": False,
     "api_key_fallback": "",   # only used if Windows Credential Manager fails
 }
 
@@ -137,6 +151,108 @@ def set_startup(enabled):
 
 
 # --------------------------------------------------------------------------
+# Explorer right-click menu
+# --------------------------------------------------------------------------
+MENU_KEY = r"Software\Classes\*\shell" + "\\" + APP_ID
+
+
+def set_context_menu(enabled):
+    """Add or remove "Upload to e-z" for all files (current user only)."""
+    if not winreg:
+        return
+    if enabled:
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, MENU_KEY) as k:
+            winreg.SetValueEx(k, None, 0, winreg.REG_SZ, "Upload to e-z")
+            # without this, Explorer hides the entry when over 15 files are selected
+            winreg.SetValueEx(k, "MultiSelectModel", 0, winreg.REG_SZ, "Player")
+            if getattr(sys, "frozen", False):
+                winreg.SetValueEx(k, "Icon", 0, winreg.REG_SZ, sys.executable)
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, MENU_KEY + r"\command") as k:
+            winreg.SetValueEx(k, None, 0, winreg.REG_SZ,
+                              f'{_launch_command()} --upload "%1"')
+    else:
+        for key in (MENU_KEY + r"\command", MENU_KEY):
+            try:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            except FileNotFoundError:
+                pass
+
+
+# Each right-clicked file starts a new process, which leaves a request here for
+# the running app to pick up.
+def queue_request(path):
+    os.makedirs(QUEUE_DIR, exist_ok=True)
+    base = os.path.join(QUEUE_DIR, f"{time.time_ns()}_{os.getpid()}")
+    with open(base + ".tmp", "w", encoding="utf-8") as f:
+        f.write(os.path.abspath(path))
+    os.replace(base + ".tmp", base + ".req")
+
+
+def take_requests():
+    try:
+        names = sorted(n for n in os.listdir(QUEUE_DIR) if n.endswith(".req"))
+    except OSError:
+        return []
+    paths = []
+    for name in names:
+        request = os.path.join(QUEUE_DIR, name)
+        try:
+            fresh = time.time() - os.path.getmtime(request) < QUEUE_MAX_AGE
+            with open(request, "r", encoding="utf-8") as f:
+                path = f.read()
+            os.remove(request)
+        except OSError:
+            continue
+        if fresh and path:
+            paths.append(path)
+    return paths
+
+
+# --------------------------------------------------------------------------
+# Theme
+# --------------------------------------------------------------------------
+DARK = {"bg": "#1e1f24", "field": "#2a2c33", "button": "#34363f", "border": "#43454f",
+        "fg": "#e6e6ea", "hint": "#9a9ca6", "accent": "#6366f1",
+        "ok": "#4ade80", "warn": "#fbbf24", "err": "#f87171", "info": "#e6e6ea"}
+LIGHT = {"hint": "#777", "ok": "#15803d", "warn": "#b45309", "err": "#b91c1c", "info": "#333"}
+
+
+def apply_dark_style(style):
+    c = DARK
+    style.theme_use("clam")
+    style.configure(".", background=c["bg"], foreground=c["fg"],
+                    fieldbackground=c["field"], bordercolor=c["border"],
+                    lightcolor=c["bg"], darkcolor=c["bg"], troughcolor=c["field"],
+                    focuscolor=c["accent"], insertcolor=c["fg"],
+                    selectbackground=c["accent"], selectforeground="#fff")
+    style.configure("TButton", background=c["button"], lightcolor=c["button"],
+                    darkcolor=c["button"])
+    style.map("TButton", background=[("pressed", c["accent"]), ("active", c["border"])])
+    style.configure("TCheckbutton", indicatorbackground=c["field"],
+                    indicatorforeground="#fff")
+    style.configure("Horizontal.TProgressbar", background=c["accent"],
+                    lightcolor=c["accent"], darkcolor=c["accent"])
+    style.map("TCheckbutton",
+              background=[("active", c["bg"])],
+              indicatorbackground=[("selected", c["accent"]), ("!selected", c["field"])])
+
+
+def set_dark_title_bar(window, dark):
+    if not user32:
+        return
+    try:
+        window.update_idletasks()
+        hwnd = user32.GetParent(window.winfo_id())
+        value = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # DWMWA_USE_IMMERSIVE_DARK_MODE (new, old)
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)) == 0:
+                break
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------
 # Icon
 # --------------------------------------------------------------------------
 def make_icon(size=64, paused=False):
@@ -152,17 +268,47 @@ def make_icon(size=64, paused=False):
 
 
 # --------------------------------------------------------------------------
+# Upload progress
+# --------------------------------------------------------------------------
+class ProgressBody(io.BytesIO):
+    """A request body that reports how much of it has been read for sending."""
+
+    def __init__(self, data, on_read):
+        super().__init__(data)
+        self.on_read = on_read
+
+    def read(self, size=-1):
+        chunk = super().read(size)
+        self.on_read(self.tell())
+        return chunk
+
+
+# --------------------------------------------------------------------------
 # The app
 # --------------------------------------------------------------------------
 class App:
-    def __init__(self):
+    def __init__(self, hidden=False):
         self.cfg = Config()
         self.api_key = self.cfg.get_key()
         self.events = queue.Queue()
         self.stop = threading.Event()
         self.history = []  # (time, ok, text)
+        self.uploads = queue.Queue()  # file paths waiting to be uploaded
+        self.status_kind = "info"
+        self.active = {}  # uploads in flight: id -> (bytes sent, total bytes)
+        self._tray_percent = None
+        self._ignore_seq = None
 
-        self.root = tk.Tk()
+        self.dnd = False
+        self.root = None
+        if TkinterDnD:
+            try:
+                self.root = TkinterDnD.Tk()
+                self.dnd = True
+            except Exception:
+                pass
+        if self.root is None:
+            self.root = tk.Tk()
         self.root.title(APP_NAME)
         self.root.resizable(False, False)
         self._icon_photo = ImageTk.PhotoImage(make_icon(64))
@@ -170,9 +316,17 @@ class App:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.build_ui()
+        self.apply_theme()
+        self.enable_drop(self.root)
         self.build_tray()
+        try:
+            # re-registered on every launch so it follows the EXE if it moves
+            set_context_menu(self.cfg["context_menu"])
+        except OSError:
+            pass
 
         threading.Thread(target=self.watch_clipboard, daemon=True).start()
+        threading.Thread(target=self.upload_worker, daemon=True).start()
         self.root.after(200, self.pump_events)
 
         if not self.api_key:
@@ -180,17 +334,11 @@ class App:
         else:
             self.set_status("Ready. Take a screenshot with Win+Shift+S or PrintScreen.", "ok")
 
-        if self.cfg["start_in_tray"] and self.api_key:
+        if (hidden or self.cfg["start_in_tray"]) and self.api_key:
             self.root.withdraw()
 
     # ---------------- UI ----------------
     def build_ui(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("vista")
-        except tk.TclError:
-            style.theme_use("clam")
-
         pad = {"padx": 14, "pady": 6}
         main = ttk.Frame(self.root, padding=6)
         main.grid()
@@ -212,7 +360,12 @@ class App:
         ttk.Button(btns, text="Paste", width=7, command=self.paste_key).pack(side="left", padx=2)
         ttk.Button(btns, text="Save", width=7, command=self.save_key).pack(side="left", padx=2)
         ttk.Label(key_box, text="Stored securely in Windows Credential Manager.",
-                  foreground="#777").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+                  style="Hint.TLabel").grid(row=2, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.premium_var = tk.BooleanVar(value=self.cfg["premium"])
+        ttk.Checkbutton(key_box, variable=self.premium_var, command=self.premium_changed,
+                        text=f"Premium member ({PREMIUM_LIMIT_MB} MB uploads instead of "
+                             f"{FREE_LIMIT_MB} MB)"
+                        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
         key_box.columnconfigure(0, weight=1)
 
         # --- Options
@@ -226,6 +379,8 @@ class App:
             ("close_to_tray", "Closing the window keeps it running in the tray"),
             ("notifications", "Show a notification when the link is copied"),
             ("open_in_browser", "Also open the link in my browser"),
+            ("context_menu", "Show \u201cUpload to e-z\u201d when right-clicking files"),
+            ("dark_theme", "Dark theme"),
         ]
         for i, (key, label) in enumerate(options):
             v = tk.BooleanVar(value=self.cfg[key])
@@ -239,11 +394,19 @@ class App:
         self.status_lbl = ttk.Label(st, text="", wraplength=380, justify="left")
         self.status_lbl.grid(row=0, column=0, sticky="w")
 
+        bar_row = ttk.Frame(st)
+        bar_row.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        bar_row.columnconfigure(0, weight=1)
+        self.progress = ttk.Progressbar(bar_row, maximum=100)
+        self.progress.grid(row=0, column=0, sticky="ew")
+        self.progress_lbl = ttk.Label(bar_row, text="", style="Hint.TLabel")
+        self.progress_lbl.grid(row=1, column=0, sticky="w")
+
         self.listbox = tk.Listbox(st, height=6, activestyle="none", width=58)
-        self.listbox.grid(row=1, column=0, pady=(8, 4), sticky="ew")
+        self.listbox.grid(row=2, column=0, pady=(8, 4), sticky="ew")
         self.listbox.bind("<Double-Button-1>", lambda e: self.copy_selected())
         row = ttk.Frame(st)
-        row.grid(row=2, column=0, sticky="ew")
+        row.grid(row=3, column=0, sticky="ew")
         ttk.Button(row, text="Copy selected link", command=self.copy_selected).pack(side="left")
         ttk.Button(row, text="Upload clipboard now",
                    command=lambda: threading.Thread(
@@ -251,9 +414,64 @@ class App:
                    ).pack(side="left", padx=6)
         ttk.Button(row, text="Hide to tray", command=self.root.withdraw).pack(side="right")
         row2 = ttk.Frame(st)
-        row2.grid(row=3, column=0, sticky="ew", pady=(6, 0))
-        ttk.Button(row2, text="📁  Browse files to upload…  (max 100 MB each)",
-                   command=self.browse_files).pack(fill="x")
+        row2.grid(row=4, column=0, sticky="ew", pady=(6, 0))
+        self.browse_btn = ttk.Button(row2, command=self.browse_files)
+        self.browse_btn.pack(fill="x")
+        self.update_browse_label()
+        if self.dnd:
+            ttk.Label(st, text="Or drag files anywhere onto this window.",
+                      style="Hint.TLabel").grid(row=5, column=0, pady=(6, 0))
+
+    def apply_theme(self):
+        dark = self.cfg["dark_theme"]
+        colors = DARK if dark else LIGHT
+        style = ttk.Style(self.root)
+        if dark:
+            apply_dark_style(style)
+            self.root.configure(background=DARK["bg"])
+            self.listbox.config(bg=DARK["field"], fg=DARK["fg"],
+                                selectbackground=DARK["accent"], selectforeground="#fff",
+                                highlightbackground=DARK["border"],
+                                highlightcolor=DARK["accent"], relief="flat")
+        else:
+            try:
+                style.theme_use("vista")
+            except tk.TclError:
+                style.theme_use("default")
+            self.root.configure(background=style.lookup("TFrame", "background"))
+            # put the listbox back to its stock colors
+            for opt in ("bg", "fg", "selectbackground", "selectforeground",
+                        "highlightbackground", "highlightcolor", "relief"):
+                self.listbox.config({opt: self.listbox.configure(opt)[3]})
+        style.configure("Hint.TLabel", foreground=colors["hint"])
+        self.status_lbl.config(foreground=colors[self.status_kind])
+        set_dark_title_bar(self.root, dark)
+
+    def limit_mb(self):
+        return PREMIUM_LIMIT_MB if self.cfg["premium"] else FREE_LIMIT_MB
+
+    def update_browse_label(self):
+        self.browse_btn.config(
+            text=f"📁  Browse files to upload…  (max {self.limit_mb()} MB each)")
+
+    def premium_changed(self):
+        self.cfg["premium"] = bool(self.premium_var.get())
+        self.cfg.save()
+        self.update_browse_label()
+
+    # ---------------- Drag and drop ----------------
+    def enable_drop(self, widget):
+        """Make this widget and everything inside it accept dropped files."""
+        if not self.dnd:
+            return
+        widget.drop_target_register(DND_FILES)
+        widget.dnd_bind("<<Drop>>", self.on_drop)
+        for child in widget.winfo_children():
+            self.enable_drop(child)
+
+    def on_drop(self, event):
+        self.enqueue_files(self.root.tk.splitlist(event.data))
+        return "copy"  # never let the source treat this as a move
 
     def paste_key(self):
         try:
@@ -276,13 +494,16 @@ class App:
         self.cfg.save()
         try:
             set_startup(self.cfg["start_with_windows"])
+            set_context_menu(self.cfg["context_menu"])
         except Exception as e:
-            messagebox.showerror(APP_NAME, f"Couldn't update startup setting:\n{e}")
+            messagebox.showerror(APP_NAME, f"Couldn't update Windows settings:\n{e}")
+        self.apply_theme()
         self.refresh_tray()
 
     def set_status(self, text, kind="info"):
-        colors = {"ok": "#15803d", "warn": "#b45309", "err": "#b91c1c", "info": "#333"}
-        self.status_lbl.config(text=text, foreground=colors.get(kind, "#333"))
+        self.status_kind = kind
+        colors = DARK if self.cfg["dark_theme"] else LIGHT
+        self.status_lbl.config(text=text, foreground=colors[kind])
 
     def add_history(self, ok, text):
         stamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -371,8 +592,35 @@ class App:
                     self.add_history(ok, text)
         except queue.Empty:
             pass
+        requested = take_requests()
+        if requested:
+            self.enqueue_files(requested)
+        self.show_progress()
         if not self.stop.is_set():
             self.root.after(200, self.pump_events)
+
+    def show_progress(self):
+        uploads = list(self.active.values())
+        percent = None
+        text = ""
+        if uploads:
+            sent = sum(u[0] for u in uploads)
+            total = sum(u[1] for u in uploads)
+            percent = int(sent * 100 / total)
+            text = (f"{percent}%  ({sent / 1048576:.1f} of {total / 1048576:.1f} MB)"
+                    if sent < total else "Sent. Waiting for e-z.host…")
+        self.progress.config(value=percent or 0)
+        self.progress_lbl.config(text=text)
+        # the tray tooltip shows progress while the window is hidden
+        if percent != self._tray_percent:
+            self._tray_percent = percent
+            if percent is None:
+                self.refresh_tray()
+            else:
+                try:
+                    self.tray.title = f"{APP_NAME}: uploading {percent}%"
+                except Exception:
+                    pass
 
     # ---------------- Clipboard watching ----------------
     def clip_seq(self):
@@ -393,7 +641,6 @@ class App:
         return None
 
     def watch_clipboard(self):
-        self._ignore_seq = None
         last = self.clip_seq()
         while not self.stop.is_set():
             time.sleep(0.25)
@@ -417,54 +664,82 @@ class App:
         self.upload_image(img)
 
     # ---------------- Upload ----------------
+    def require_key(self):
+        if self.api_key:
+            return True
+        self.show_window()
+        messagebox.showwarning(APP_NAME, "Add your upload key first.")
+        return False
+
     def browse_files(self):
-        if not self.api_key:
-            self.show_window()
-            messagebox.showwarning(APP_NAME, "Add your upload key first.")
+        if not self.require_key():
             return
         self.show_window()
         paths = filedialog.askopenfilenames(
             parent=self.root,
-            title="Choose images or videos to upload",
+            title="Choose files to upload",
             filetypes=[
-                ("Images and videos",
-                 "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.mp4 *.webm *.mov *.mkv *.avi"),
+                ("All files", "*.*"),
                 ("Images", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
                 ("Videos", "*.mp4 *.webm *.mov *.mkv *.avi"),
-                ("All files", "*.*"),
             ],
         )
         if paths:
-            threading.Thread(target=self.upload_paths, args=(list(paths),),
-                             daemon=True).start()
+            self.enqueue_files(paths)
 
-    def upload_paths(self, paths):
-        urls = []
-        for i, path in enumerate(paths, 1):
-            label = f"({i}/{len(paths)}) " if len(paths) > 1 else ""
-            url = self.upload_path(path, label)
-            if url:
-                urls.append(url)
-        if urls:
-            pyperclip.copy("\n".join(urls))
-            self._ignore_seq = self.clip_seq()
-            msg = ("Link copied to clipboard." if len(urls) == 1
-                   else f"{len(urls)} links copied to clipboard.")
-            self.events.put(("status", True, "Done! " + msg))
-            self.notify(msg)
-            if self.cfg["open_in_browser"]:
-                for u in urls:
-                    webbrowser.open(u)
+    def enqueue_files(self, paths):
+        """Queue files from the file picker, drag and drop, or right-click."""
+        if not self.require_key():
+            return
+        for path in paths:
+            self.uploads.put(path)
+
+    def upload_worker(self):
+        # One worker, so files that arrive together end up in one clipboard copy.
+        while not self.stop.is_set():
+            path = self.uploads.get()
+            urls = []
+            while path is not None:
+                waiting = self.uploads.qsize()
+                url = self.upload_path(path, f"({waiting} more queued) " if waiting else "")
+                if url:
+                    urls.append(url)
+                try:
+                    path = self.uploads.get(timeout=1.5)
+                except queue.Empty:
+                    path = None
+            if urls:
+                self.copy_links(urls)
+
+    def copy_links(self, urls):
+        pyperclip.copy("\n".join(urls))
+        self._ignore_seq = self.clip_seq()
+        msg = ("Link copied to clipboard." if len(urls) == 1
+               else f"{len(urls)} links copied to clipboard.")
+        self.events.put(("status", True, "Done! " + msg))
+        self.notify(msg)
+        if self.cfg["open_in_browser"]:
+            for u in urls:
+                webbrowser.open(u)
+
+    def too_big(self, name, size):
+        limit = self.limit_mb()
+        if size <= limit * 1024 * 1024:
+            return False
+        self._fail(f"{name}: {size / 1048576:.1f} MB is over the {limit} MB limit.")
+        return True
 
     def upload_path(self, path, label=""):
         name = os.path.basename(path)
+        if os.path.isdir(path):
+            self._fail(f"{name}: folders can't be uploaded, only files.")
+            return None
         try:
             size = os.path.getsize(path)
         except OSError as e:
             self._fail(f"{name}: can't read file ({e})")
             return None
-        if size > MAX_UPLOAD_BYTES:
-            self._fail(f"{name}: {size / 1048576:.1f} MB is over the 100 MB limit.")
+        if self.too_big(name, size):
             return None
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         try:
@@ -480,6 +755,8 @@ class App:
         img.save(buf, format="PNG")
         buf.seek(0)
         name = datetime.datetime.now().strftime("screenshot_%Y%m%d_%H%M%S.png")
+        if self.too_big(name, buf.getbuffer().nbytes):
+            return
         url = self.send(name, buf, "image/png", timeout=60, label="Uploading screenshot…")
         if url:
             pyperclip.copy(url)
@@ -495,12 +772,25 @@ class App:
             self._fail("No upload key set. Open the app and add it.")
             return None
         self.events.put(("status", True, label))
+        upload_id = object()
         try:
             # POST to uploadURL, header key: API_Key, body = the file
-            resp = requests.post(
-                UPLOAD_URL,
+            # build the multipart body first so the bytes sent can be counted
+            form = requests.Request(
+                "POST", UPLOAD_URL,
                 headers={"key": self.api_key},
                 files={"file": (name, fileobj, mime)},
+            ).prepare()
+            total = len(form.body)
+            self.active[upload_id] = (0, total)
+
+            def on_read(sent):
+                self.active[upload_id] = (sent, total)
+
+            resp = requests.post(
+                UPLOAD_URL,
+                headers=dict(form.headers),
+                data=ProgressBody(form.body, on_read),
                 timeout=timeout,
             )
             if resp.status_code in (401, 403):
@@ -523,6 +813,8 @@ class App:
             self._fail("Upload timed out.")
         except Exception as e:
             self._fail(f"{name}: {e}")
+        finally:
+            self.active.pop(upload_id, None)
         return None
 
     def _fail(self, msg):
@@ -545,9 +837,14 @@ def ensure_single_instance():
 
 
 if __name__ == "__main__":
+    # "--upload <file>" is how the right-click menu calls us
+    upload = sys.argv[2:] if sys.argv[1:2] == ["--upload"] else []
+    for path in upload:
+        queue_request(path)
     if not ensure_single_instance():
-        r = tk.Tk()
-        r.withdraw()
-        messagebox.showinfo(APP_NAME, "Already running. Look for it in the system tray.")
+        if not upload:  # the running app will pick the request up on its own
+            r = tk.Tk()
+            r.withdraw()
+            messagebox.showinfo(APP_NAME, "Already running. Look for it in the system tray.")
         sys.exit(0)
-    App().run()
+    App(hidden=bool(upload)).run()

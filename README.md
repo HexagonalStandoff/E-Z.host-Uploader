@@ -17,6 +17,11 @@ A moment later, the link is on your clipboard, ready to paste.
 
 - **Automatic uploads** from `Win+Shift+S` and `PrintScreen`, with no extra hotkeys to learn
 - **Link copied to clipboard** as soon as the upload finishes
+- **Drag and drop** any file anywhere onto the window to upload it
+- **Right-click upload**: "Upload to e-z" in Explorer's file menu
+- **Dark theme** (on by default)
+- **Progress bar** for uploads, also shown as a percentage in the tray tooltip
+- **Premium member** checkbox: 100 MB upload limit when checked, 25 MB when not
 - **Simple GUI** for entering your upload key
 - **Secure key storage** in Windows Credential Manager (not saved as plain text)
 - **Start with Windows** option
@@ -83,14 +88,14 @@ note: `build.bat` will not function if you have pathlib installed. Uninstall wit
 Or run the build manually:
 
 ```bat
-python -m pip install requests pyperclip pystray pillow keyring pyinstaller
-python -m PyInstaller --onefile --noconsole --name EZUploader --hidden-import keyring.backends.Windows ezuploader.py
+python -m pip install requests pyperclip pystray pillow keyring tkinterdnd2 pyinstaller
+python -m PyInstaller --onefile --noconsole --name EZUploader --hidden-import keyring.backends.Windows --collect-all tkinterdnd2 ezuploader.py
 ```
 
 ### Option 2: Run from source
 
 ```bat
-python -m pip install requests pyperclip pystray pillow keyring
+python -m pip install requests pyperclip pystray pillow keyring tkinterdnd2
 python ezuploader.py
 ```
 
@@ -113,6 +118,9 @@ python ezuploader.py
 | Closing the window keeps it running in the tray | The X button hides the window instead of quitting. |
 | Show a notification when the link is copied | Toast notifications for success and failure. |
 | Also open the link in my browser | Opens the uploaded image after each upload. |
+| Show "Upload to e-z" when right-clicking files | Adds or removes the Explorer menu entry. On Windows 11 it is under **Show more options**. |
+| Dark theme | Switches between the dark and light look. |
+| Premium member | Under the upload key. Raises the per-file limit from 25 MB to 100 MB. |
 
 ### Tray menu
 
@@ -130,8 +138,9 @@ python ezuploader.py
 | Upload key | Windows Credential Manager (service `EZScreenshotUploader`) |
 | Settings | `%APPDATA%\EZScreenshotUploader\config.json` |
 | Startup entry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` |
+| Right-click menu entry | `HKCU\Software\Classes\*\shell\EZScreenshotUploader` |
 
-Screenshots are uploaded from memory, and nothing is written to disk. To fully remove the app, turn off **Start with Windows**, delete the EXE, delete the settings folder, and remove the credential from Credential Manager if you want.
+Screenshots are uploaded from memory, and nothing is written to disk. Right-click uploads briefly leave a small request file (the file's path) in `%APPDATA%\EZScreenshotUploader\queue`. To fully remove the app, turn off **Start with Windows** and the right-click option, delete the EXE, delete the settings folder, and remove the credential from Credential Manager if you want.
 
 ---
 
@@ -174,7 +183,6 @@ Screenshots are uploaded from memory, and nothing is written to disk. To fully r
 
 Pull requests are welcome. Ideas:
 
-- Support for video/GIF uploads
 - Custom filename options
 - Configurable upload domain
 - Deleting an upload from the history
